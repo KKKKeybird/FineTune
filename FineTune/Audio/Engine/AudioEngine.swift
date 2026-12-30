@@ -1351,12 +1351,23 @@ final class AudioEngine {
         Task {
             for (app, tap) in tapsToSwitch {
                 do {
-                    let preferredTapSourceUID = self.preferredTapSourceDeviceUID(forOutputUIDs: [targetUID], isFollowsDefault: true)
-                    try await tap.switchDevice(to: targetUID, preferredTapSourceDeviceUID: preferredTapSourceUID)
+                    // Pre-attenuate before crossfading onto a lower-gain software device so
+                    // studio monitors/headphones don't get a brief full-scale burst during warmup.
+                    let targetGain = self.effectiveVolume(for: app.id, deviceUIDs: [targetUID])
+                    if targetGain < tap.volume {
+                        tap.volume = targetGain
+                    }
+                    // targetUID IS the intended system default (even if setDefaultDevice's async
+                    // HAL notification hasn't updated deviceVolumeMonitor.defaultDeviceUID yet),
+                    // so pass targetUID directly to keep stream-specific capture on multichannel DACs.
+                    try await tap.switchDevice(to: targetUID, preferredTapSourceDeviceUID: targetUID)
                     self.applyTapOutputState(to: tap, for: app.id, deviceUIDs: [targetUID])
                     self.applyAutoEQToTap(tap)
                 } catch {
-                    self.logger.error("Failed to switch \(app.name) to \(targetUID): \(error.localizedDescription)")
+                    self.logger.error("Failed to switch \(app.name) to \(targetUID): \(error.localizedDescription) — recreating tap")
+                    if self.followsDefault.contains(app.id), self.appDeviceRouting[app.id] == targetUID {
+                        await self.recreateTap(for: app.id, overrideDeviceUIDs: [targetUID])
+                    }
                 }
             }
         }
@@ -1571,6 +1582,12 @@ final class AudioEngine {
             }
         }
 
+        // Ensure DeviceVolumeMonitor has seeded volume/mute state (including persisted
+        // `.software` gain) for the connected device before any tap switches to it.
+        // DeviceVolumeMonitor's Observation callback runs on a later MainActor turn,
+        // and alive-watcher retries don't mutate outputDevices at all.
+        deviceVolumeMonitor.refreshOutputDeviceStates()
+
         // Only override the default if the newly connected device IS the highest-priority
         // device (i.e., a higher-priority device just came back). If a lower-priority device
         // connects while the user is on a higher-priority device, respect the current default —
@@ -1589,10 +1606,12 @@ final class AudioEngine {
             installAliveWatcher(deviceID: device.id, uid: deviceUID, name: deviceName)
         }
 
-        if isNewDeviceHigherPriority, deviceUID != currentDefault {
-            // A higher-priority device reconnected — switch to it
+        if isNewDeviceHigherPriority {
+            // Highest-priority device connected: switch macOS default if needed, AND
+            // confirm lastConfirmedDefaultUID + route followsDefault taps even when macOS
+            // already auto-switched during AudioDeviceMonitor's 50ms debounce (issue #375).
             reEvaluateOutputDefault()
-        } else if !isNewDeviceHigherPriority, currentDefault == deviceUID {
+        } else if currentDefault == deviceUID {
             // macOS already auto-switched to the lower-priority device — restore
             // what the user was on (not highest priority — they may have chosen a mid-priority device)
             restoreConfirmedDefault()
@@ -1993,9 +2012,9 @@ final class AudioEngine {
     /// Tears down and recreates a tap for a given PID, preserving routing and settings.
     /// Async: awaits full CoreAudio resource teardown before creating the replacement tap
     /// to prevent orphaned IO procs from accumulating (issue #176).
-    private func recreateTap(for pid: pid_t) async {
+    private func recreateTap(for pid: pid_t, overrideDeviceUIDs: [String]? = nil) async {
         guard let oldTap = taps.removeValue(forKey: pid) else { return }
-        let deviceUIDs = oldTap.currentDeviceUIDs
+        let deviceUIDs = overrideDeviceUIDs ?? oldTap.currentDeviceUIDs
         await oldTap.invalidateAsync()
 
         // Set cooldown to prevent thrashing
