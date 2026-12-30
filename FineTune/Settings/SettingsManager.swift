@@ -476,13 +476,20 @@ final class SettingsManager {
         settings.outputDevicePriority
     }
 
+    // CoreAudio assigns a session timestamp to these two AirPlay UID formats.
+    // Match the entire ID so unrelated hardware ending in "-Audio" stays intact.
+    static func isAirPlaySessionUID(_ uid: String) -> Bool {
+        uid.wholeMatch(of: /(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}-[0-9]{10,}-airplay/) != nil ||
+        uid.wholeMatch(of: /[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}-[0-9]{10,}-Audio/) != nil
+    }
+
     func setDevicePriorityOrder(_ uids: [String]) {
-        settings.outputDevicePriority = uids
+        settings.outputDevicePriority = uids.filter { !Self.isAirPlaySessionUID($0) }
         scheduleSave()
     }
 
     func ensureDeviceInPriority(_ uid: String) {
-        guard !settings.outputDevicePriority.contains(uid) else { return }
+        guard !Self.isAirPlaySessionUID(uid), !settings.outputDevicePriority.contains(uid) else { return }
         settings.outputDevicePriority.append(uid)
         scheduleSave()
     }
@@ -582,8 +589,7 @@ final class SettingsManager {
     ///   - connectedOrder: The user's reordered list of currently-connected UIDs.
     /// - Returns: Merged priority list preserving disconnected positions relative to connected anchors.
     func mergeDevicePriorityOrder(oldPriority: [String], connectedOrder: [String]) {
-        settings.outputDevicePriority = Self.mergePriorityOrder(oldPriority: oldPriority, connectedOrder: connectedOrder)
-        scheduleSave()
+        setDevicePriorityOrder(Self.mergePriorityOrder(oldPriority: oldPriority, connectedOrder: connectedOrder))
     }
 
     /// Input device variant of `mergeDevicePriorityOrder`.
@@ -876,6 +882,9 @@ final class SettingsManager {
         do {
             let data = try Data(contentsOf: settingsURL)
             settings = try JSONDecoder().decode(Settings.self, from: data)
+            if settings.outputDevicePriority.contains(where: { Self.isAirPlaySessionUID($0) }) {
+                setDevicePriorityOrder(settings.outputDevicePriority)
+            }
             logger.debug("Loaded settings with \(self.settings.appVolumes.count) volumes, \(self.settings.appDeviceRouting.count) device routings, \(self.settings.appMutes.count) mutes, \(self.settings.appEQSettings.count) EQ settings")
         } catch {
             logger.error("Failed to load settings: \(error.localizedDescription)")
